@@ -4,6 +4,12 @@ import Toybox.Lang;
 //! scripts/analyze_field_hr.py so the device and the desktop helpers agree.
 module HrModel {
 
+    //! Plausible HR range; samples outside it are discarded. The upper end is
+    //! what one byte of the window buffer holds: a larger value would crash.
+    const HR_MIN = 25;
+    const HR_MAX = 255;
+    const HIST_BINS = 231;
+
     //! Lower BPM bounds of Z2..Z5 for the dual-threshold five-zone model, or
     //! null when the anchors are invalid or rounding empties a zone.
     //! Integer division gives floor(0.90 * x) exactly, matching the Python helper.
@@ -38,7 +44,13 @@ module HrModel {
         return zone;
     }
 
+    //! An LTHR usable on its own, without a VT1.
+    function validLthr(lthr as Number) as Boolean {
+        return lthr >= 30 && lthr <= HR_MAX;
+    }
+
     //! Physiological domain 0..2: below VT1, VT1 through below LTHR, at or above LTHR.
+    //! Without a VT1 (0) domain 0 stays empty and domain 1 is everything below LTHR.
     function domainFor(hr as Number, vt1 as Number, lthr as Number) as Number {
         if (hr >= lthr) {
             return 2;
@@ -53,10 +65,13 @@ module HrModel {
         public var windows as Array<Number>;
         public var best as Array<Float?>;
         public var domainSeconds as Array<Number> = [0, 0, 0];
-        public var vt1 as Number = 0;
-        public var lthr as Number = 0;
         public var maxGap as Number;
 
+        private var _vt1 as Number = 0;
+        private var _lthr as Number = 0;
+        //! Seconds spent at each bpm from HR_MIN, so the domains can be
+        //! recounted when the thresholds change during a ride.
+        private var _hist as Array<Number>;
         private var _buf as ByteArray;
         private var _size as Number;
         private var _idx as Number = 0;
@@ -80,11 +95,75 @@ module HrModel {
             for (var i = 0; i < windows.size(); i++) {
                 _sums[i] = 0;
             }
+            _hist = new Array<Number>[HIST_BINS];
+            for (var i = 0; i < HIST_BINS; i++) {
+                _hist[i] = 0;
+            }
+        }
+
+        //! Set the anchors (0 = unknown) and recount the ride so far with them.
+        public function setThresholds(vt1 as Number, lthr as Number) as Void {
+            _vt1 = vt1;
+            _lthr = lthr;
+            recountDomains();
+        }
+
+        private function recountDomains() as Void {
+            domainSeconds = [0, 0, 0];
+            if (_lthr <= 0) {
+                return;
+            }
+            for (var i = 0; i < HIST_BINS; i++) {
+                domainSeconds[domainFor(i + HR_MIN, _vt1, _lthr)] += _hist[i];
+            }
+        }
+
+        //! Everything worth keeping across a restart, as Storage-safe values.
+        //! The rolling windows are left out: a restart takes longer than maxGap,
+        //! so the run they belong to has ended anyway.
+        public function snapshot() as Array {
+            var saved = new Array<Float>[best.size()];
+            for (var i = 0; i < best.size(); i++) {
+                var value = best[i];
+                saved[i] = value == null ? 0.0 : value; // 0 = window not reached yet
+            }
+            return [saved, _hist];
+        }
+
+        //! Load a snapshot() of the same ride. Returns false, changing nothing,
+        //! when the data does not have the expected shape.
+        public function restore(state as Object?) as Boolean {
+            if (!(state instanceof Array) || state.size() != 2) {
+                return false;
+            }
+            var savedBest = state[0];
+            var savedHist = state[1];
+            if (!(savedBest instanceof Array) || savedBest.size() != windows.size()
+                    || !(savedHist instanceof Array) || savedHist.size() != HIST_BINS) {
+                return false;
+            }
+            for (var i = 0; i < HIST_BINS; i++) {
+                if (!(savedHist[i] instanceof Number)) {
+                    return false;
+                }
+            }
+            for (var i = 0; i < windows.size(); i++) {
+                if (!(savedBest[i] instanceof Float)) {
+                    return false;
+                }
+            }
+            for (var i = 0; i < windows.size(); i++) {
+                var value = savedBest[i] as Float;
+                best[i] = value > 0 ? value : null;
+            }
+            _hist = savedHist as Array<Number>;
+            recountDomains();
+            return true;
         }
 
         //! Feed one observation; t is wall-clock seconds, hr may be null.
         public function addSample(t as Number, hr as Number?) as Void {
-            if (hr == null || hr < 25 || hr > 260) {
+            if (hr == null || hr < HR_MIN || hr > HR_MAX) {
                 return;
             }
             var lastT = _lastT;
@@ -137,8 +216,9 @@ module HrModel {
                     }
                 }
             }
-            if (lthr > 0) {
-                domainSeconds[domainFor(hr, vt1, lthr)]++;
+            _hist[hr - HR_MIN]++;
+            if (_lthr > 0) {
+                domainSeconds[domainFor(hr, _vt1, _lthr)]++;
             }
         }
 

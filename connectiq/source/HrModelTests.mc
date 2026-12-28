@@ -1,8 +1,10 @@
 import Toybox.Activity;
+import Toybox.Application;
 import Toybox.Graphics;
 import Toybox.Lang;
 import Toybox.System;
 import Toybox.Test;
+import Toybox.Time;
 
 // Mirrors scripts/tests/test_calculate_hr_zones.py and the window tests in
 // scripts/tests/test_analyze_field_hr.py. Run: monkeydo <prg> <device> -t
@@ -84,7 +86,7 @@ function testIgnoresMissingAndImplausibleHr(logger as Test.Logger) as Boolean {
     var tracker = new HrModel.Tracker([2], 12);
     tracker.addSample(0, 140);
     tracker.addSample(1, null);
-    tracker.addSample(2, 300);
+    tracker.addSample(2, 256); // does not fit the byte buffer; used to crash
     tracker.addSample(3, 140);
     Test.assertEqual(tracker.best[0], 140.0);
     return true;
@@ -93,8 +95,7 @@ function testIgnoresMissingAndImplausibleHr(logger as Test.Logger) as Boolean {
 (:test)
 function testDomainShares(logger as Test.Logger) as Boolean {
     var tracker = new HrModel.Tracker([2], 12);
-    tracker.vt1 = 150;
-    tracker.lthr = 188;
+    tracker.setThresholds(150, 188);
     var hrs = [120, 130, 160, 190];
     for (var t = 0; t < hrs.size(); t++) {
         tracker.addSample(t, hrs[t]);
@@ -102,6 +103,123 @@ function testDomainShares(logger as Test.Logger) as Boolean {
     Test.assertEqual(tracker.domainPct(0), 50);
     Test.assertEqual(tracker.domainPct(1), 25);
     Test.assertEqual(tracker.domainPct(2), 25);
+    return true;
+}
+
+(:test)
+function testLthrAloneSplitsTheRideInTwo(logger as Test.Logger) as Boolean {
+    var tracker = new HrModel.Tracker([2], 12);
+    tracker.setThresholds(0, 188);
+    var hrs = [120, 130, 187, 188];
+    for (var t = 0; t < hrs.size(); t++) {
+        tracker.addSample(t, hrs[t]);
+    }
+    Test.assertEqual(tracker.domainPct(0), 0);
+    Test.assertEqual(tracker.domainPct(1), 75);
+    Test.assertEqual(tracker.domainPct(2), 25);
+    Test.assert(!HrModel.validLthr(0));
+    Test.assert(!HrModel.validLthr(256));
+    Test.assert(HrModel.validLthr(188));
+    return true;
+}
+
+(:test)
+function testChangingThresholdsRecountsTheRide(logger as Test.Logger) as Boolean {
+    // Thresholds entered mid-ride apply to the seconds already ridden.
+    var tracker = new HrModel.Tracker([2], 12);
+    var hrs = [25, 130, 160, 255];
+    for (var t = 0; t < hrs.size(); t++) {
+        tracker.addSample(t * 100, hrs[t]);
+    }
+    Test.assert(tracker.domainPct(0) == null);
+    tracker.setThresholds(150, 188);
+    Test.assertEqual(tracker.domainPct(0), 50);
+    Test.assertEqual(tracker.domainPct(1), 25);
+    Test.assertEqual(tracker.domainPct(2), 25);
+    tracker.setThresholds(0, 150);
+    Test.assertEqual(tracker.domainPct(1), 50);
+    Test.assertEqual(tracker.domainPct(2), 50);
+    return true;
+}
+
+function rideInfo(startS as Number, timerMs as Number, state as Activity.TimerState) as Activity.Info {
+    var info = new Activity.Info();
+    info.timerState = state;
+    info.startTime = new Time.Moment(startS);
+    info.timerTime = timerMs;
+    info.currentHeartRate = 150;
+    return info;
+}
+
+(:test)
+function testRideSurvivesRestart(logger as Test.Logger) as Boolean {
+    var before = new HrThresholdsField(false);
+    before.compute(rideInfo(1000000, 5000, Activity.TIMER_STATE_ON));
+    var tracker = new HrModel.Tracker(WINDOW_SECONDS, 12);
+    for (var t = 0; t < 1300; t++) {
+        tracker.addSample(t, 170);
+    }
+    var climbs = new ClimbModel.Detector(12);
+    climbs.params = climbParams();
+    rideClimb(climbs, 900, 180, null);
+    // Through real Storage, so the types are proven to be storable.
+    Application.Storage.setValue("test_ride", [1, 1000000, 1300000, tracker.snapshot(), climbs.snapshot()] as Array<Application.Storage.ValueType>);
+    var saved = Application.Storage.getValue("test_ride");
+    Application.Storage.deleteValue("test_ride");
+
+    // Another ride, or a timer behind the saved one, is not this ride.
+    var other = new HrThresholdsField(false);
+    other.compute(rideInfo(1000001, 1400000, Activity.TIMER_STATE_ON));
+    Test.assert(!other.restoreState(saved));
+    var early = new HrThresholdsField(false);
+    early.compute(rideInfo(1000000, 1000, Activity.TIMER_STATE_ON));
+    Test.assert(!early.restoreState(saved));
+    // Nothing to compare with until the activity is running or paused.
+    var idle = new HrThresholdsField(false);
+    idle.compute(rideInfo(1000000, 1400000, Activity.TIMER_STATE_OFF));
+    Test.assert(!idle.restoreState(saved));
+    Test.assert(idle.rideState() == null);
+
+    var after = new HrThresholdsField(false);
+    after.compute(rideInfo(1000000, 1400000, Activity.TIMER_STATE_PAUSED));
+    Test.assert(after.restoreState(saved));
+    var state = after.rideState() as Array;
+    Test.assertEqual((state[3] as Array)[0][0], 170.0);
+    Test.assertEqual((state[3] as Array)[0][1], 0.0);
+    Test.assertEqual((state[3] as Array)[1][170 - HrModel.HR_MIN], 1300);
+    Test.assertEqual((state[4] as Array)[0], 900);
+    Test.assert(near((state[4] as Array)[4], 232.2, 0.3));
+    return true;
+}
+
+(:test)
+function testRestoreRejectsDamagedData(logger as Test.Logger) as Boolean {
+    var field = new HrThresholdsField(false);
+    field.compute(rideInfo(1000000, 1400000, Activity.TIMER_STATE_ON));
+    var damaged = [null, 7, [], [1, 1000000, 0], [2, 1000000, 0, [], []], [1, 1000000, 0, null, null],
+        [1, 1000000, 0, [[0.0, 0.0, 0.0, 0.0], [1, 2]], []]];
+    for (var i = 0; i < damaged.size(); i++) {
+        Test.assert(!field.restoreState(damaged[i]));
+    }
+    return true;
+}
+
+(:test)
+function testSnapshotKeepsClimbInProgress(logger as Test.Logger) as Boolean {
+    var detector = new ClimbModel.Detector(12);
+    detector.params = climbParams();
+    rideClimb(detector, 900, 0, 240);
+    Test.assert(detector.current() != null);
+    Test.assert(detector.best == null);
+    var state = detector.snapshot();
+    Test.assert(detector.current() != null); // saving does not end the climb
+    var restored = new ClimbModel.Detector(12);
+    restored.restore(state);
+    var climb = restored.best as ClimbModel.Climb;
+    Test.assert(climb.durationS >= 890);
+    Test.assert(near(climb.measuredW, 240.0, 0.01));
+    restored.restore([]);
+    Test.assert(restored.best != null);
     return true;
 }
 
