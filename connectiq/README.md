@@ -15,7 +15,8 @@ Everything on the device is deterministic arithmetic; the judgement calls
 | Best 20–60 min HR and its gap to LTHR | |
 | Climb virtual power, low–high range (live and best climb) | Best climb power (base, low, high), duration, grade |
 
-The layout adapts to the field size: one-line, half-page and full-page.
+The layout adapts to the field size: one-line, half-page and full-page. It is
+chosen from the device's own font heights, not from fixed pixel sizes.
 
 ## Behaviour that matches the Python helpers
 
@@ -24,9 +25,24 @@ The layout adapts to the field size: one-line, half-page and full-page.
   `build_zones()`.
 - Best windows: 1 Hz runs, gaps up to `MaxGap` seconds (default 12, the
   `--max-interpolation-gap-seconds` default) are linearly interpolated, longer
-  gaps or paused timer end the run. HR outside 25–260 bpm is discarded.
-- Thresholds are never inferred. With VT1/LTHR unset the field colours by the
-  rider's Garmin cycling zones and shows a setup prompt instead of domains.
+  gaps or paused timer end the run. HR outside 25–255 bpm is discarded.
+- Thresholds are never inferred. With LTHR alone the bar has two parts (below
+  LTHR, at or above it), the best windows show their gap to LTHR, and only
+  `pct_above_lthr` of the three shares is written to the FIT file. The zone badge
+  then follows the rider's Garmin cycling zones, because the zone model needs
+  both anchors. With no LTHR the field shows a setup prompt instead of the bar.
+- Thresholds changed during a ride apply to the whole ride: the field keeps
+  seconds per bpm and recounts them.
+
+## Restart during a ride
+
+Every 60 s, and when the timer pauses or stops or the app closes, the field
+saves the best windows, seconds per bpm and the best climb (including one in
+progress) to Connect IQ storage. After a restart it loads them only if the
+activity has the same start time and its timer is no more than 60 s behind the
+saved one.
+Resetting or saving the activity deletes them. At most about a minute is lost.
+A rolling window or climb that was running at the restart ends there.
 
 ## Climb virtual power
 
@@ -63,7 +79,7 @@ from physics, exactly as `climb_power()` does:
 
 | Key | Meaning | Default |
 |---|---|---|
-| `VT1` | VT1/GET heart rate, bpm | 0 (unset) |
+| `VT1` | VT1/GET heart rate, bpm (optional) | 0 (unset) |
 | `LTHR` | Cycling LTHR/LT2, bpm | 0 (unset) |
 | `MaxGap` | Longest HR/sample gap to bridge, seconds | 12 |
 | `RiderKg` | Rider mass, kg (0 = Garmin profile weight) | 0 |

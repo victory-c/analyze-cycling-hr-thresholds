@@ -15,6 +15,14 @@ class HrThresholdsApp extends Application.AppBase {
         return [field];
     }
 
+    //! Runs when the Edge shuts down or switches profile, mid-ride included.
+    public function onStop(state as Dictionary?) as Void {
+        var field = _field;
+        if (field != null) {
+            field.saveRide();
+        }
+    }
+
     public function onSettingsChanged() as Void {
         var field = _field;
         if (field != null) {

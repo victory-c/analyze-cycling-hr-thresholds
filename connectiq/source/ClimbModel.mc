@@ -295,17 +295,53 @@ module ClimbModel {
             _head = 0;
         }
 
+        // Monkey C's call stack is small and segment() is already deep in it, so
+        // these call it directly instead of through another function.
         private function finish() as Void {
             _inClimb = false;
-            var climb = segment(_topT, _topD, _topA, _topRho, _topPowerSum, _topPowerSeconds);
+            best = better(best, segment(_topT, _topD, _topA, _topRho, _topPowerSum, _topPowerSeconds));
+        }
+
+        //! The stronger climb; one shorter than MIN_CLIMB_S never replaces kept.
+        private function better(kept as Climb?, climb as Climb?) as Climb? {
             if (climb == null || climb.durationS < MIN_CLIMB_S) {
+                return kept;
+            }
+            var base = climb.powerW[1];
+            if (base != null && (kept == null || kept.powerW[1] == null || base > (kept.powerW[1] as Float))) {
+                return climb;
+            }
+            return kept;
+        }
+
+        //! Best climb so far as Storage-safe values, empty when there is none. A
+        //! climb in progress is included, so a restart near the summit keeps it.
+        public function snapshot() as Array {
+            var climb = best;
+            if (_inClimb) {
+                climb = better(best, segment(_topT, _topD, _topA, _topRho, _topPowerSum, _topPowerSeconds));
+            }
+            if (climb == null) {
+                return [];
+            }
+            var measured = climb.measuredW;
+            return [climb.durationS, climb.distanceM, climb.gainM, climb.powerW[0], climb.powerW[1], climb.powerW[2],
+                measured == null ? -1.0 : measured]; // -1 = no power meter
+        }
+
+        //! Load a snapshot() of the same ride; ignores data of the wrong shape.
+        public function restore(state as Object?) as Void {
+            if (!(state instanceof Array) || state.size() != 7 || !(state[0] instanceof Number)) {
                 return;
             }
-            var current = best;
-            var base = climb.powerW[1];
-            if (base != null && (current == null || current.powerW[1] == null || base > (current.powerW[1] as Float))) {
-                best = climb;
+            for (var i = 1; i < 7; i++) {
+                if (!(state[i] instanceof Float)) {
+                    return;
+                }
             }
+            var measured = state[6] as Float;
+            best = new Climb(state[0] as Number, state[1] as Float, state[2] as Float,
+                [state[3], state[4], state[5]] as Array<Float?>, measured < 0 ? null : measured);
         }
 
         private function segment(endT as Number, endD as Float, endA as Float, endRho as Float, powerSum as Number, powerSeconds as Number) as Climb? {
